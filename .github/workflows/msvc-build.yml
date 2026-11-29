@@ -1,0 +1,123 @@
+# Builds the whole suite with upstream's documented MSVC route (README "Build from source"):
+#   cmake --preset windows-msvc            (Visual Studio 17 2022, x64, all plugins, /WX)
+#   cmake --build --preset windows-release
+#   ctest --preset windows-release
+# The Zig helper RuffnecKkMapSenseMapgen.exe is not part of this route: it is only copied in
+# when RUFFNECKK_MAPSENSE_MAPGEN_EXECUTABLE is set (plugins/mapsense/CMakeLists.txt), so no Zig.
+# Lives only on branch ci-msvc.
+name: MSVC build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ci-msvc
+
+permissions:
+  contents: read
+
+jobs:
+  msvc:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      LOGS: ${{ github.workspace }}\build-logs
+    steps:
+      # The fork has only ever been built from LF checkouts; keep the bytes the same here.
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Tool versions
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:LOGS | Out-Null
+          cmake --version
+          ctest --version
+          git --version
+          $PSVersionTable.PSVersion.ToString()
+
+      - name: Configure (cmake --preset windows-msvc)
+        id: configure
+        run: |
+          cmake --preset windows-msvc 2>&1 | Tee-Object -FilePath "$env:LOGS\configure.log"
+          exit $LASTEXITCODE
+
+      # MSBuild keeps building the projects that do not depend on a failed one (it does not
+      # stop at the first failing target), so one run shows every target that fails.
+      # The error-only file log feeds the summary below.
+      - name: Build (cmake --build --preset windows-release)
+        id: build
+        if: steps.configure.outcome == 'success'
+        run: |
+          cmake --build --preset windows-release -- /m /nologo `
+            "/flp1:LogFile=$env:LOGS\msbuild-errors.log;ErrorsOnly" `
+            "/flp2:LogFile=$env:LOGS\msbuild.log;Verbosity=normal" `
+            "/flp3:LogFile=$env:LOGS\msbuild-warnings.log;WarningsOnly"
+          exit $LASTEXITCODE
+
+      # Runs even after a failed build, so the tests whose targets did build still report.
+      - name: Test (ctest --preset windows-release)
+        id: test
+        if: always() && steps.configure.outcome == 'success'
+        run: |
+          ctest --preset windows-release --output-on-failure `
+            --output-log "$env:LOGS\ctest.log"
+          exit $LASTEXITCODE
+
+      - name: Summary
+        if: always()
+        run: |
+          $out = [System.Collections.Generic.List[string]]::new()
+          $out.Add('## MSVC build')
+          $out.Add('')
+          $out.Add('| Step | Result |')
+          $out.Add('|---|---|')
+          $out.Add("| Configure | ${{ steps.configure.outcome }} |")
+          $out.Add("| Build | ${{ steps.build.outcome }} |")
+          $out.Add("| Test | ${{ steps.test.outcome }} |")
+
+          function Add-Excerpt([string]$title, [string]$path, [string]$pattern) {
+              if (-not (Test-Path -LiteralPath $path)) { return }
+              $lines = @(Get-Content -LiteralPath $path |
+                  Where-Object { $_ -match $pattern } |
+                  Select-Object -Unique -First 40)
+              if ($lines.Count -eq 0) { return }
+              $out.Add('')
+              $out.Add("### $title (first $($lines.Count) lines)")
+              $out.Add('')
+              $out.Add('```text')
+              foreach ($line in $lines) { $out.Add($line.Trim()) }
+              $out.Add('```')
+          }
+
+          if ('${{ steps.configure.outcome }}' -eq 'failure') {
+              Add-Excerpt 'Configure errors' "$env:LOGS\configure.log" 'CMake Error|error|Error'
+          }
+          if ('${{ steps.build.outcome }}' -eq 'failure') {
+              Add-Excerpt 'Build errors' "$env:LOGS\msbuild-errors.log" '\S'
+          }
+          if ('${{ steps.test.outcome }}' -eq 'failure') {
+              Add-Excerpt 'Failed tests' "$env:LOGS\ctest.log" '\*\*\*Failed|\*\*\*Exception|Not Run|Could not find|tests failed|FAILED|error'
+          }
+          $out.Add('')
+          $out.Add('Full logs: the msvc-build-logs artifact of this run (uploaded on failure).')
+          $out | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: msvc-build-logs
+          if-no-files-found: ignore
+          retention-days: 14
+          path: |
+            build-logs/
+            build/msvc/CMakeFiles/CMakeConfigureLog.yaml
+            build/msvc/Testing/Temporary/LastTest*.log
